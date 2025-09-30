@@ -163,10 +163,69 @@ async def handle_start(message: Message, state: FSMContext):
     await state.clear()
     user_id = message.from_user.id
     if await check_subscription(user_id):
-        await message.answer(f"👋 Добро пожаловать, {message.from_user.first_name}!\n\nВаша подписка активна. Я — ваш личный 'Финансовый Алхимик'.\n\nНачните новый диалог или выберите существующий с помощью команды /sessions.")
+        keyboard = InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="💬 Новая сессия", callback_data="menu_new")],
+            [InlineKeyboardButton(text="🗂 Мои сессии", callback_data="menu_sessions")],
+            [InlineKeyboardButton(text="ℹ️ О боте", callback_data="menu_about")]
+        ])
+        await message.answer(
+            f"👋 Добро пожаловать, {message.from_user.first_name}!\n\n"
+            f"Я — ваш личный *'Финансовый Алхимик'*.\n\n"
+            f"Выберите действие из меню ниже:",
+            reply_markup=keyboard
+        )
     else:
         keyboard = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text=f"🚀 Оформить подписку ({SUBSCRIPTION_PRICE} ★)", callback_data="subscribe")]])
         await message.answer(f"👋 Привет, {message.from_user.first_name}!\n\nЯ — 'Финансовый Алхимик', эксперт по нестандартным способам достижения финансовой свободы.\n\nДля доступа к моим знаниям необходима подписка. Стоимость: *{SUBSCRIPTION_PRICE} Telegram Stars* на *{SUBSCRIPTION_DURATION} дней*.", reply_markup=keyboard)
+
+@dp.message(Command("menu"))
+async def handle_menu(message: Message):
+    keyboard = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="💬 Новая сессия", callback_data="menu_new")],
+        [InlineKeyboardButton(text="🗂 Мои сессии", callback_data="menu_sessions")],
+        [InlineKeyboardButton(text="ℹ️ О боте", callback_data="menu_about")]
+    ])
+    await message.answer("📋 *Главное меню*\n\nВыберите действие:", reply_markup=keyboard)
+
+@dp.callback_query(F.data == "menu_new")
+async def handle_menu_new(callback: CallbackQuery, state: FSMContext):
+    await state.clear()
+    await callback.message.edit_text("🔄 Начата новая сессия. Все предыдущие контексты сброшены. Задавайте ваш первый вопрос.")
+    await callback.answer()
+
+@dp.callback_query(F.data == "menu_sessions")
+async def handle_menu_sessions(callback: CallbackQuery):
+    await callback.message.delete()
+    await show_sessions_page(callback.from_user.id, 1, callback.message)
+    await callback.answer()
+
+@dp.callback_query(F.data == "menu_about")
+async def handle_menu_about(callback: CallbackQuery):
+    about_text = (
+        "ℹ️ *О боте 'Финансовый Алхимик'*\n\n"
+        "Я — AI-ассистент, специализирующийся на нестандартных способах достижения финансовой свободы.\n\n"
+        "*Доступные команды:*\n"
+        "• /start - Главное меню\n"
+        "• /menu - Показать меню\n"
+        "• /new - Начать новую сессию\n"
+        "• /sessions - Список ваших сессий\n"
+        "• /subscribe - Оформить подписку"
+    )
+    keyboard = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="◀️ Назад в меню", callback_data="back_to_menu")]
+    ])
+    await callback.message.edit_text(about_text, reply_markup=keyboard)
+    await callback.answer()
+
+@dp.callback_query(F.data == "back_to_menu")
+async def handle_back_to_menu(callback: CallbackQuery):
+    keyboard = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="💬 Новая сессия", callback_data="menu_new")],
+        [InlineKeyboardButton(text="🗂 Мои сессии", callback_data="menu_sessions")],
+        [InlineKeyboardButton(text="ℹ️ О боте", callback_data="menu_about")]
+    ])
+    await callback.message.edit_text("📋 *Главное меню*\n\nВыберите действие:", reply_markup=keyboard)
+    await callback.answer()
 
 @dp.callback_query(F.data == "subscribe")
 @dp.message(Command("subscribe"))
