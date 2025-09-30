@@ -69,6 +69,27 @@ async def update_subscription(user_id: int, days: int):
         await db.commit()
     logging.info(f"Подписка для пользователя {user_id} обновлена до {end_date}.")
 
+async def get_subscription_info(user_id: int) -> dict | None:
+    # Тестовые пользователи
+    if user_id in TEST_USER_IDS:
+        return {"is_test": True, "end_date": None, "days_left": None}
+
+    async with aiosqlite.connect(DB_NAME) as db:
+        async with db.execute("SELECT end_date FROM subscriptions WHERE user_id = ?", (user_id,)) as cursor:
+            row = await cursor.fetchone()
+            if row:
+                end_date = datetime.fromisoformat(row[0])
+                now = datetime.now()
+                is_active = end_date > now
+                days_left = (end_date - now).days if is_active else 0
+                return {
+                    "is_test": False,
+                    "end_date": end_date,
+                    "days_left": days_left,
+                    "is_active": is_active
+                }
+    return None
+
 # --- 3. УПРАВЛЕНИЕ СОСТОЯНИЕМ (FSM) ---
 class UserState(StatesGroup):
     session_id = State()
@@ -166,6 +187,7 @@ async def handle_start(message: Message, state: FSMContext):
         keyboard = InlineKeyboardMarkup(inline_keyboard=[
             [InlineKeyboardButton(text="💬 Новая сессия", callback_data="menu_new")],
             [InlineKeyboardButton(text="🗂 Мои сессии", callback_data="menu_sessions")],
+            [InlineKeyboardButton(text="⭐️ Моя подписка", callback_data="menu_subscription")],
             [InlineKeyboardButton(text="ℹ️ О боте", callback_data="menu_about")]
         ])
         await message.answer(
@@ -183,6 +205,7 @@ async def handle_menu(message: Message):
     keyboard = InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="💬 Новая сессия", callback_data="menu_new")],
         [InlineKeyboardButton(text="🗂 Мои сессии", callback_data="menu_sessions")],
+        [InlineKeyboardButton(text="⭐️ Моя подписка", callback_data="menu_subscription")],
         [InlineKeyboardButton(text="ℹ️ О боте", callback_data="menu_about")]
     ])
     await message.answer("📋 *Главное меню*\n\nВыберите действие:", reply_markup=keyboard)
@@ -217,11 +240,97 @@ async def handle_menu_about(callback: CallbackQuery):
     await callback.message.edit_text(about_text, reply_markup=keyboard)
     await callback.answer()
 
+@dp.callback_query(F.data == "menu_subscription")
+async def handle_menu_subscription(callback: CallbackQuery):
+    sub_info = await get_subscription_info(callback.from_user.id)
+
+    if sub_info and sub_info.get("is_test"):
+        text = (
+            "⭐️ *Ваша подписка*\n\n"
+            "🧪 *Тестовый доступ* (без ограничений)\n\n"
+            "Вы находитесь в списке тестовых пользователей и имеете неограниченный доступ ко всем функциям бота."
+        )
+        keyboard = InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="◀️ Назад в меню", callback_data="back_to_menu")]
+        ])
+    elif sub_info and sub_info.get("is_active"):
+        end_date = sub_info["end_date"]
+        days_left = sub_info["days_left"]
+
+        text = (
+            "⭐️ *Ваша подписка*\n\n"
+            f"✅ *Статус:* Активна\n"
+            f"📅 *Действует до:* {end_date.strftime('%d.%m.%Y %H:%M')}\n"
+            f"⏳ *Осталось дней:* {days_left}\n\n"
+        )
+
+        if days_left <= 3:
+            text += "⚠️ Подписка скоро истечёт. Не забудьте продлить!"
+
+        keyboard = InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="🔄 Продлить подписку", callback_data="subscribe")],
+            [InlineKeyboardButton(text="◀️ Назад в меню", callback_data="back_to_menu")]
+        ])
+    else:
+        text = (
+            "⭐️ *Ваша подписка*\n\n"
+            "❌ *Статус:* Не активна\n\n"
+            "Оформите подписку для доступа ко всем функциям бота."
+        )
+        keyboard = InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text=f"🚀 Оформить ({SUBSCRIPTION_PRICE} ★)", callback_data="subscribe")],
+            [InlineKeyboardButton(text="◀️ Назад в меню", callback_data="back_to_menu")]
+        ])
+
+    await callback.message.edit_text(text, reply_markup=keyboard)
+    await callback.answer()
+
+@dp.message(Command("subscription"))
+async def handle_subscription_command(message: Message):
+    sub_info = await get_subscription_info(message.from_user.id)
+
+    if sub_info and sub_info.get("is_test"):
+        text = (
+            "⭐️ *Ваша подписка*\n\n"
+            "🧪 *Тестовый доступ* (без ограничений)\n\n"
+            "Вы находитесь в списке тестовых пользователей."
+        )
+        await message.answer(text)
+    elif sub_info and sub_info.get("is_active"):
+        end_date = sub_info["end_date"]
+        days_left = sub_info["days_left"]
+
+        text = (
+            "⭐️ *Ваша подписка*\n\n"
+            f"✅ *Статус:* Активна\n"
+            f"📅 *Действует до:* {end_date.strftime('%d.%m.%Y %H:%M')}\n"
+            f"⏳ *Осталось дней:* {days_left}\n\n"
+        )
+
+        if days_left <= 3:
+            text += "⚠️ Подписка скоро истечёт!"
+            keyboard = InlineKeyboardMarkup(inline_keyboard=[
+                [InlineKeyboardButton(text="🔄 Продлить подписку", callback_data="subscribe")]
+            ])
+            await message.answer(text, reply_markup=keyboard)
+        else:
+            await message.answer(text)
+    else:
+        text = (
+            "⭐️ *Ваша подписка*\n\n"
+            "❌ *Статус:* Не активна"
+        )
+        keyboard = InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text=f"🚀 Оформить ({SUBSCRIPTION_PRICE} ★)", callback_data="subscribe")]
+        ])
+        await message.answer(text, reply_markup=keyboard)
+
 @dp.callback_query(F.data == "back_to_menu")
 async def handle_back_to_menu(callback: CallbackQuery):
     keyboard = InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="💬 Новая сессия", callback_data="menu_new")],
         [InlineKeyboardButton(text="🗂 Мои сессии", callback_data="menu_sessions")],
+        [InlineKeyboardButton(text="⭐️ Моя подписка", callback_data="menu_subscription")],
         [InlineKeyboardButton(text="ℹ️ О боте", callback_data="menu_about")]
     ])
     await callback.message.edit_text("📋 *Главное меню*\n\nВыберите действие:", reply_markup=keyboard)
