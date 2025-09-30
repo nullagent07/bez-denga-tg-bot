@@ -112,7 +112,9 @@ class SubscriptionMiddleware:
     async def __call__(self, handler, event: Message | CallbackQuery, data):
         if isinstance(event, Message) and event.text and event.text.startswith(("/start", "/subscribe")):
             return await handler(event, data)
-        if isinstance(event, (CallbackQuery, PreCheckoutQuery)) or hasattr(event, 'successful_payment'):
+        if isinstance(event, (CallbackQuery, PreCheckoutQuery)):
+            return await handler(event, data)
+        if isinstance(event, Message) and event.successful_payment:
             return await handler(event, data)
         user_id = event.from_user.id
         if not await check_subscription(user_id):
