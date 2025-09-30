@@ -74,14 +74,29 @@ class UserState(StatesGroup):
     session_id = State()
 
 # --- 4. КЛИЕНТ ДЛЯ ВЗАИМОДЕЙСТВИЯ С AGENTOS API ---
-async def get_agent_sessions(user_id: int):
+async def get_agent_sessions(user_id: int, page: int = 1, limit: int = 5):
     try:
-        response = await http_client.get(f"{AGENT_OS_URL}/sessions", params={"user_id": str(user_id), "limit": 10, "sort_order": "desc"})
+        response = await http_client.get(f"{AGENT_OS_URL}/sessions", params={
+            "user_id": str(user_id),
+            "limit": limit,
+            "page": page,
+            "sort_order": "desc"
+        })
         response.raise_for_status()
-        return response.json().get("data", [])
+        json_data = response.json()
+        return json_data.get("data", []), json_data.get("total", 0)
     except httpx.HTTPError as e:
         logging.error(f"Ошибка при получении сессий AgentOS: {e}")
-        return []
+        return [], 0
+
+async def delete_agent_session(session_id: str):
+    try:
+        response = await http_client.delete(f"{AGENT_OS_URL}/sessions/{session_id}")
+        response.raise_for_status()
+        return True
+    except httpx.HTTPError as e:
+        logging.error(f"Ошибка при удалении сессии {session_id}: {e}")
+        return False
 
 async def agent_chat(user_id: int, message: str, session_id: str | None, bot_message: Message):
     data = {"user_id": str(user_id), "message": message, "stream": "true"}
@@ -178,23 +193,74 @@ async def handle_new_session(message: Message, state: FSMContext):
 
 @dp.message(Command("sessions"))
 async def handle_list_sessions(message: Message):
-    sessions = await get_agent_sessions(message.from_user.id)
-    if not sessions:
+    await show_sessions_page(message.from_user.id, 1, message)
+
+async def show_sessions_page(user_id: int, page: int, message: Message):
+    sessions, total = await get_agent_sessions(user_id, page=page, limit=5)
+    if not sessions and page == 1:
         await message.answer("🗂️ У вас пока нет сохраненных сессий. Просто начните диалог, и первая сессия будет создана автоматически.")
         return
+
+    # Если API не вернул total, вычисляем на основе количества сессий
+    if total == 0 and sessions:
+        total = len(sessions) if len(sessions) < 5 else (page * 5 + 1)
+
     buttons = []
     for session in sessions:
-        session_id, s_name = session.get('session_id'), session.get('session_name', 'Без имени')
-        s_name = (s_name[:47] + "...") if len(s_name) > 50 else s_name
-        buttons.append([InlineKeyboardButton(text=s_name, callback_data=f"session_{session_id}")])
-    keyboard = InlineKeyboardMarkup(inline_keyboard=buttons)
-    await message.answer("🗂️ *Выберите сессию для продолжения:*", reply_markup=keyboard)
+        session_id = session.get('session_id')
+        s_name = session.get('session_name', 'Без имени')
+        # Укорачиваем название чтобы поместилось с кнопкой удаления
+        s_name = (s_name[:35] + "...") if len(s_name) > 38 else s_name
+        # Название и кнопка удаления в одном ряду
+        buttons.append([
+            InlineKeyboardButton(text=f"💬 {s_name}", callback_data=f"select_{session_id}"),
+            InlineKeyboardButton(text="❌", callback_data=f"delete_{session_id}")
+        ])
 
-@dp.callback_query(F.data.startswith("session_"))
+    # Кнопки пагинации
+    total_pages = max(1, (total + 4) // 5) if total > 0 else 1
+    nav_buttons = []
+    if page > 1:
+        nav_buttons.append(InlineKeyboardButton(text="◀️", callback_data=f"page_{page-1}"))
+    # Показываем кнопку вперед только если есть еще сессии
+    if len(sessions) >= 5:
+        nav_buttons.append(InlineKeyboardButton(text="▶️", callback_data=f"page_{page+1}"))
+    if nav_buttons:
+        buttons.append(nav_buttons)
+
+    keyboard = InlineKeyboardMarkup(inline_keyboard=buttons)
+    page_info = f" (стр. {page})" if len(sessions) >= 5 or page > 1 else ""
+    text = f"🗂️ *Ваши сессии*{page_info}\n\nВыберите сессию для продолжения:"
+    await message.answer(text, reply_markup=keyboard)
+
+@dp.callback_query(F.data.startswith("select_"))
 async def handle_select_session(callback: CallbackQuery, state: FSMContext):
-    session_id = callback.data.split("_")[1]
+    session_id = callback.data.split("_", 1)[1]
     await state.update_data(session_id=session_id)
     await callback.message.edit_text(f"✅ Сессия *`{session_id[:8]}`* выбрана. Можете продолжать диалог.")
+    await callback.answer()
+
+@dp.callback_query(F.data.startswith("delete_"))
+async def handle_delete_session(callback: CallbackQuery, state: FSMContext):
+    session_id = callback.data.split("_", 1)[1]
+    success = await delete_agent_session(session_id)
+    if success:
+        # Очищаем состояние если удалили активную сессию
+        user_data = await state.get_data()
+        if user_data.get("session_id") == session_id:
+            await state.clear()
+        await callback.answer("✅ Сессия удалена", show_alert=True)
+        # Обновляем список
+        await callback.message.delete()
+        await show_sessions_page(callback.from_user.id, 1, callback.message)
+    else:
+        await callback.answer("❌ Ошибка при удалении сессии", show_alert=True)
+
+@dp.callback_query(F.data.startswith("page_"))
+async def handle_page_navigation(callback: CallbackQuery):
+    page = int(callback.data.split("_")[1])
+    await callback.message.delete()
+    await show_sessions_page(callback.from_user.id, page, callback.message)
     await callback.answer()
 
 @dp.message(F.text)
