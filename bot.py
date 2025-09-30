@@ -28,8 +28,14 @@ logging.basicConfig(level=logging.INFO)
 BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
 AGENT_OS_URL = os.getenv("AGENT_OS_URL")
 AGENT_ID = os.getenv("AGENT_ID")
-SUBSCRIPTION_PRICE = int(os.getenv("SUBSCRIPTION_PRICE_STARS", 10))
-SUBSCRIPTION_DURATION = int(os.getenv("SUBSCRIPTION_DURATION_DAYS", 30))
+
+# Пакеты токенов (stars : tokens)
+TOKEN_PACKAGES = {
+    1: 100000,   # 50 звезд = 100k токенов
+    100: 250000,  # 100 звезд = 250k токенов
+    200: 600000,  # 200 звезд = 600k токенов
+}
+
 TEST_USER_IDS = [int(uid) for uid in os.getenv("TEST_USER_IDS", "").split(",") if uid.strip()]
 
 WEB_SERVER_HOST = os.getenv("WEB_SERVER_HOST", "127.0.0.1")
@@ -48,59 +54,105 @@ DB_NAME = "subscriptions.db"
 
 async def init_db():
     async with aiosqlite.connect(DB_NAME) as db:
-        await db.execute("CREATE TABLE IF NOT EXISTS subscriptions (user_id INTEGER PRIMARY KEY, end_date TEXT NOT NULL)")
+        # Создаем новую таблицу с токенами
+        await db.execute("""
+            CREATE TABLE IF NOT EXISTS user_credits (
+                user_id INTEGER PRIMARY KEY,
+                tokens_balance INTEGER NOT NULL DEFAULT 0,
+                tokens_used INTEGER NOT NULL DEFAULT 0,
+                last_reset_date TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            )
+        """)
         await db.commit()
 
+async def check_and_reset_tokens(user_id: int):
+    """Проверяет и обнуляет токены если прошел месяц"""
+    async with aiosqlite.connect(DB_NAME) as db:
+        async with db.execute("SELECT last_reset_date FROM user_credits WHERE user_id = ?", (user_id,)) as cursor:
+            row = await cursor.fetchone()
+            if row:
+                last_reset = datetime.fromisoformat(row[0])
+                now = datetime.now()
+                # Проверяем прошел ли месяц
+                if (now.year > last_reset.year) or (now.year == last_reset.year and now.month > last_reset.month):
+                    # Обнуляем токены и обновляем дату
+                    await db.execute(
+                        "UPDATE user_credits SET tokens_balance = 0, tokens_used = 0, last_reset_date = ? WHERE user_id = ?",
+                        (now.isoformat(), user_id)
+                    )
+                    await db.commit()
+                    logging.info(f"Токены пользователя {user_id} обнулены (новый месяц)")
+
 async def check_subscription(user_id: int) -> bool:
+    """Проверяет есть ли у пользователя токены"""
     # Тестовые пользователи всегда имеют доступ
     if user_id in TEST_USER_IDS:
         return True
+
+    await check_and_reset_tokens(user_id)
+
     async with aiosqlite.connect(DB_NAME) as db:
-        async with db.execute("SELECT end_date FROM subscriptions WHERE user_id = ?", (user_id,)) as cursor:
+        async with db.execute("SELECT tokens_balance FROM user_credits WHERE user_id = ?", (user_id,)) as cursor:
             row = await cursor.fetchone()
-            if row:
-                return datetime.fromisoformat(row[0]) > datetime.now()
+            if row and row[0] > 0:
+                return True
     return False
 
-async def update_subscription(user_id: int, days: int):
+async def add_tokens(user_id: int, tokens: int):
+    """Добавляет токены пользователю"""
+    now = datetime.now()
     async with aiosqlite.connect(DB_NAME) as db:
-        # Проверяем есть ли уже подписка
-        async with db.execute("SELECT end_date FROM subscriptions WHERE user_id = ?", (user_id,)) as cursor:
+        # Проверяем есть ли запись
+        async with db.execute("SELECT tokens_balance FROM user_credits WHERE user_id = ?", (user_id,)) as cursor:
             row = await cursor.fetchone()
             if row:
-                # Если подписка есть и еще активна, добавляем дни к существующей дате
-                existing_end = datetime.fromisoformat(row[0])
-                if existing_end > datetime.now():
-                    end_date = existing_end + timedelta(days=days)
-                else:
-                    # Если подписка истекла, начинаем с текущей даты
-                    end_date = datetime.now() + timedelta(days=days)
+                # Добавляем токены к существующему балансу
+                await db.execute(
+                    "UPDATE user_credits SET tokens_balance = tokens_balance + ? WHERE user_id = ?",
+                    (tokens, user_id)
+                )
             else:
-                # Новая подписка
-                end_date = datetime.now() + timedelta(days=days)
-
-        await db.execute("INSERT INTO subscriptions (user_id, end_date) VALUES (?, ?) ON CONFLICT(user_id) DO UPDATE SET end_date = excluded.end_date", (user_id, end_date.isoformat()))
+                # Создаем новую запись
+                await db.execute(
+                    "INSERT INTO user_credits (user_id, tokens_balance, tokens_used, last_reset_date, created_at) VALUES (?, ?, 0, ?, ?)",
+                    (user_id, tokens, now.isoformat(), now.isoformat())
+                )
         await db.commit()
-    logging.info(f"Подписка для пользователя {user_id} продлена до {end_date}.")
+    logging.info(f"Пользователю {user_id} добавлено {tokens} токенов")
+
+async def deduct_tokens(user_id: int, tokens: int) -> bool:
+    """Списывает токены у пользователя. Возвращает True если успешно"""
+    async with aiosqlite.connect(DB_NAME) as db:
+        async with db.execute("SELECT tokens_balance FROM user_credits WHERE user_id = ?", (user_id,)) as cursor:
+            row = await cursor.fetchone()
+            if row and row[0] >= tokens:
+                await db.execute(
+                    "UPDATE user_credits SET tokens_balance = tokens_balance - ?, tokens_used = tokens_used + ? WHERE user_id = ?",
+                    (tokens, tokens, user_id)
+                )
+                await db.commit()
+                return True
+    return False
 
 async def get_subscription_info(user_id: int) -> dict | None:
+    """Получает информацию о кредитах пользователя"""
     # Тестовые пользователи
     if user_id in TEST_USER_IDS:
-        return {"is_test": True, "end_date": None, "days_left": None}
+        return {"is_test": True, "tokens_balance": None, "tokens_used": None}
+
+    await check_and_reset_tokens(user_id)
 
     async with aiosqlite.connect(DB_NAME) as db:
-        async with db.execute("SELECT end_date FROM subscriptions WHERE user_id = ?", (user_id,)) as cursor:
+        async with db.execute("SELECT tokens_balance, tokens_used, last_reset_date FROM user_credits WHERE user_id = ?", (user_id,)) as cursor:
             row = await cursor.fetchone()
             if row:
-                end_date = datetime.fromisoformat(row[0])
-                now = datetime.now()
-                is_active = end_date > now
-                days_left = (end_date - now).days if is_active else 0
                 return {
                     "is_test": False,
-                    "end_date": end_date,
-                    "days_left": days_left,
-                    "is_active": is_active
+                    "tokens_balance": row[0],
+                    "tokens_used": row[1],
+                    "last_reset_date": datetime.fromisoformat(row[2]),
+                    "is_active": row[0] > 0
                 }
     return None
 
@@ -138,6 +190,8 @@ async def agent_chat(user_id: int, message: str, session_id: str | None, bot_mes
     if session_id: data["session_id"] = session_id
     full_response = ""
     last_edit_time = asyncio.get_event_loop().time()
+    total_tokens_used = 0
+
     try:
         async with http_client.stream("POST", f"{AGENT_OS_URL}/agents/{AGENT_ID}/runs", data=data) as response:
             response.raise_for_status()
@@ -163,10 +217,21 @@ async def agent_chat(user_id: int, message: str, session_id: str | None, bot_mes
                                     if current_time - last_edit_time > 1.0:
                                         await bot_message.edit_text(full_response + "...")
                                         last_edit_time = current_time
+                            # Извлекаем метрики токенов
+                            elif data_json.get("event") == "RunMetrics":
+                                metrics = data_json.get("metrics", {})
+                                total_tokens_used = metrics.get("total_tokens", 0)
+                                logging.info(f"Токены использованы: {total_tokens_used}")
                         except json.JSONDecodeError as e:
                             logging.warning(f"JSON decode error: {e}, data: {data_str[:100]}")
 
-        logging.info(f"Финальный ответ длиной {len(full_response)} символов")
+        # Списываем токены у пользователя (только для не-тестовых)
+        if user_id not in TEST_USER_IDS and total_tokens_used > 0:
+            success = await deduct_tokens(user_id, total_tokens_used)
+            if not success:
+                logging.warning(f"Не удалось списать {total_tokens_used} токенов у пользователя {user_id}")
+
+        logging.info(f"Финальный ответ длиной {len(full_response)} символов, токенов: {total_tokens_used}")
         await bot_message.edit_text(full_response or "Агент завершил работу, но не предоставил ответ.")
     except httpx.HTTPStatusError as e:
         await bot_message.edit_text(f"❌ *Ошибка сервера агента:* `{e.response.status_code}`. Попробуйте позже.")
@@ -184,11 +249,11 @@ class SubscriptionMiddleware:
             return await handler(event, data)
         user_id = event.from_user.id
         if not await check_subscription(user_id):
-            keyboard = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text=f"🚀 Оформить ({SUBSCRIPTION_PRICE} ★)", callback_data="subscribe")]])
+            keyboard = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="💰 Купить токены", callback_data="buy_tokens")]])
             if isinstance(event, Message):
-                await event.answer("⚠️ *Доступ ограничен.*\n\nДля использования этого бота необходима активная подписка.", reply_markup=keyboard)
+                await event.answer("⚠️ *Недостаточно токенов.*\n\nДля использования AI-агента необходимо купить токены.", reply_markup=keyboard)
             elif isinstance(event, CallbackQuery):
-                await event.message.answer("⚠️ *Доступ ограничен.*\n\nДля использования этого бота необходима активная подписка.", reply_markup=keyboard)
+                await event.message.answer("⚠️ *Недостаточно токенов.*\n\nДля использования AI-агента необходимо купить токены.", reply_markup=keyboard)
                 await event.answer()
             return
         return await handler(event, data)
@@ -211,8 +276,18 @@ async def handle_start(message: Message, state: FSMContext):
             reply_markup=keyboard
         )
     else:
-        keyboard = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text=f"🚀 Оформить подписку ({SUBSCRIPTION_PRICE} ★)", callback_data="subscribe")]])
-        await message.answer(f"👋 Привет, {message.from_user.first_name}!\n\nЯ — 'Финансовый Алхимик', эксперт по нестандартным способам достижения финансовой свободы.\n\nДля доступа к моим знаниям необходима подписка. Стоимость: *{SUBSCRIPTION_PRICE} Telegram Stars* на *{SUBSCRIPTION_DURATION} дней*.", reply_markup=keyboard)
+        keyboard = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="💰 Купить токены", callback_data="buy_tokens")]])
+        await message.answer(
+            f"👋 Привет, {message.from_user.first_name}!\n\n"
+            f"Я — *'Финансовый Алхимик'*, AI-эксперт по нестандартным способам достижения финансовой свободы.\n\n"
+            f"Для начала работы купите токены.\n\n"
+            f"💎 Доступные пакеты:\n"
+            f"• 100K токенов - 1 ★\n"
+            f"• 250K токенов - 100 ★\n"
+            f"• 600K токенов - 200 ★\n\n"
+            f"ℹ️ Токены обнуляются каждый месяц, если не использованы.",
+            reply_markup=keyboard
+        )
 
 @dp.message(Command("menu"))
 async def handle_menu(message: Message):
@@ -260,82 +335,84 @@ async def handle_menu_subscription(callback: CallbackQuery):
 
     if sub_info and sub_info.get("is_test"):
         text = (
-            "⭐️ *Ваша подписка*\n\n"
+            "💳 *Ваш баланс*\n\n"
             "🧪 *Тестовый доступ* (без ограничений)\n\n"
-            "Вы находитесь в списке тестовых пользователей и имеете неограниченный доступ ко всем функциям бота."
+            "Вы находитесь в списке тестовых пользователей и имеете неограниченный доступ."
         )
         keyboard = InlineKeyboardMarkup(inline_keyboard=[
             [InlineKeyboardButton(text="◀️ Назад в меню", callback_data="back_to_menu")]
         ])
     elif sub_info and sub_info.get("is_active"):
-        end_date = sub_info["end_date"]
-        days_left = sub_info["days_left"]
+        balance = sub_info["tokens_balance"]
+        used = sub_info["tokens_used"]
+        reset_date = sub_info["last_reset_date"]
+
+        balance_k = balance // 1000
+        used_k = used // 1000
 
         text = (
-            "⭐️ *Ваша подписка*\n\n"
-            f"✅ *Статус:* Активна\n"
-            f"📅 *Действует до:* {end_date.strftime('%d.%m.%Y %H:%M')}\n"
-            f"⏳ *Осталось дней:* {days_left}\n\n"
+            "💳 *Ваш баланс*\n\n"
+            f"💎 *Токенов:* {balance_k}K ({balance:,})\n"
+            f"📊 *Использовано:* {used_k}K ({used:,})\n"
+            f"📅 *Сброс:* {reset_date.strftime('%d.%m.%Y')}\n\n"
         )
 
-        if days_left <= 3:
-            text += "⚠️ Подписка скоро истечёт. Не забудьте продлить!"
+        if balance < 10000:
+            text += "⚠️ Баланс заканчивается! Пополните токены."
 
         keyboard = InlineKeyboardMarkup(inline_keyboard=[
-            [InlineKeyboardButton(text="🔄 Продлить подписку", callback_data="subscribe")],
+            [InlineKeyboardButton(text="💰 Купить токены", callback_data="buy_tokens")],
             [InlineKeyboardButton(text="◀️ Назад в меню", callback_data="back_to_menu")]
         ])
     else:
         text = (
-            "⭐️ *Ваша подписка*\n\n"
-            "❌ *Статус:* Не активна\n\n"
-            "Оформите подписку для доступа ко всем функциям бота."
+            "💳 *Ваш баланс*\n\n"
+            "❌ *Токенов:* 0\n\n"
+            "Купите токены для использования AI-агента."
         )
         keyboard = InlineKeyboardMarkup(inline_keyboard=[
-            [InlineKeyboardButton(text=f"🚀 Оформить ({SUBSCRIPTION_PRICE} ★)", callback_data="subscribe")],
+            [InlineKeyboardButton(text="💰 Купить токены", callback_data="buy_tokens")],
             [InlineKeyboardButton(text="◀️ Назад в меню", callback_data="back_to_menu")]
         ])
 
     await callback.message.edit_text(text, reply_markup=keyboard)
     await callback.answer()
 
-@dp.message(Command("subscription"))
-async def handle_subscription_command(message: Message):
+@dp.message(Command("balance"))
+async def handle_balance_command(message: Message):
+    """Показывает баланс токенов"""
     sub_info = await get_subscription_info(message.from_user.id)
 
     if sub_info and sub_info.get("is_test"):
         text = (
-            "⭐️ *Ваша подписка*\n\n"
-            "🧪 *Тестовый доступ* (без ограничений)\n\n"
-            "Вы находитесь в списке тестовых пользователей."
+            "💳 *Ваш баланс*\n\n"
+            "🧪 *Тестовый доступ* (без ограничений)"
         )
         await message.answer(text)
     elif sub_info and sub_info.get("is_active"):
-        end_date = sub_info["end_date"]
-        days_left = sub_info["days_left"]
+        balance = sub_info["tokens_balance"]
+        used = sub_info["tokens_used"]
+        balance_k = balance // 1000
+        used_k = used // 1000
 
         text = (
-            "⭐️ *Ваша подписка*\n\n"
-            f"✅ *Статус:* Активна\n"
-            f"📅 *Действует до:* {end_date.strftime('%d.%m.%Y %H:%M')}\n"
-            f"⏳ *Осталось дней:* {days_left}\n\n"
+            "💳 *Ваш баланс*\n\n"
+            f"💎 *Токенов:* {balance_k}K ({balance:,})\n"
+            f"📊 *Использовано:* {used_k}K ({used:,})"
         )
 
-        if days_left <= 3:
-            text += "⚠️ Подписка скоро истечёт!"
+        if balance < 10000:
+            text += "\n\n⚠️ Баланс заканчивается!"
             keyboard = InlineKeyboardMarkup(inline_keyboard=[
-                [InlineKeyboardButton(text="🔄 Продлить подписку", callback_data="subscribe")]
+                [InlineKeyboardButton(text="💰 Купить токены", callback_data="buy_tokens")]
             ])
             await message.answer(text, reply_markup=keyboard)
         else:
             await message.answer(text)
     else:
-        text = (
-            "⭐️ *Ваша подписка*\n\n"
-            "❌ *Статус:* Не активна"
-        )
+        text = "💳 *Ваш баланс*\n\n❌ *Токенов:* 0"
         keyboard = InlineKeyboardMarkup(inline_keyboard=[
-            [InlineKeyboardButton(text=f"🚀 Оформить ({SUBSCRIPTION_PRICE} ★)", callback_data="subscribe")]
+            [InlineKeyboardButton(text="💰 Купить токены", callback_data="buy_tokens")]
         ])
         await message.answer(text, reply_markup=keyboard)
 
@@ -350,14 +427,50 @@ async def handle_back_to_menu(callback: CallbackQuery):
     await callback.message.edit_text("📋 *Главное меню*\n\nВыберите действие:", reply_markup=keyboard)
     await callback.answer()
 
-@dp.callback_query(F.data == "subscribe")
-@dp.message(Command("subscribe"))
-async def handle_subscribe(event: Message | CallbackQuery):
-    prices = [LabeledPrice(label=f"Подписка на {SUBSCRIPTION_DURATION} дней", amount=SUBSCRIPTION_PRICE)]
-    chat_id = event.chat.id if isinstance(event, Message) else event.message.chat.id
-    await bot.send_invoice(chat_id=chat_id, title="Подписка на Финансового Алхимика", description=f"Доступ к агенту на {SUBSCRIPTION_DURATION} дней.", payload="monthly_subscription", currency="XTR", prices=prices)
+@dp.callback_query(F.data == "buy_tokens")
+@dp.message(Command("buy"))
+async def handle_buy_tokens(event: Message | CallbackQuery):
+    """Показывает пакеты токенов для покупки"""
+    buttons = []
+    for stars, tokens in TOKEN_PACKAGES.items():
+        tokens_k = tokens // 1000
+        buttons.append([InlineKeyboardButton(
+            text=f"💎 {tokens_k}K токенов - {stars} ★",
+            callback_data=f"package_{stars}"
+        )])
+
+    keyboard = InlineKeyboardMarkup(inline_keyboard=buttons)
+    text = (
+        "💰 *Покупка токенов*\n\n"
+        "Выберите пакет токенов:\n\n"
+        "ℹ️ Токены сбрасываются каждый месяц, если вы их не использовали."
+    )
+
     if isinstance(event, CallbackQuery):
+        await event.message.edit_text(text, reply_markup=keyboard)
         await event.answer()
+    else:
+        await event.answer(text, reply_markup=keyboard)
+
+@dp.callback_query(F.data.startswith("package_"))
+async def handle_package_selection(callback: CallbackQuery):
+    """Обрабатывает выбор пакета"""
+    stars = int(callback.data.split("_")[1])
+    tokens = TOKEN_PACKAGES[stars]
+    tokens_k = tokens // 1000
+
+    prices = [LabeledPrice(label=f"{tokens_k}K токенов", amount=stars)]
+    chat_id = callback.message.chat.id
+
+    await bot.send_invoice(
+        chat_id=chat_id,
+        title="Токены для Финансового Алхимика",
+        description=f"Пакет {tokens_k}K токенов для использования AI-агента.",
+        payload=f"tokens_{stars}_{tokens}",
+        currency="XTR",
+        prices=prices
+    )
+    await callback.answer()
 
 @dp.pre_checkout_query()
 async def pre_checkout_query_handler(pre_checkout_query: PreCheckoutQuery):
@@ -365,8 +478,22 @@ async def pre_checkout_query_handler(pre_checkout_query: PreCheckoutQuery):
 
 @dp.message(F.successful_payment)
 async def successful_payment_handler(message: Message):
-    await update_subscription(message.from_user.id, SUBSCRIPTION_DURATION)
-    await message.answer(f"🎉 *Оплата прошла успешно!*\n\nВаша подписка активна на {SUBSCRIPTION_DURATION} дней. Теперь вы можете задавать мне вопросы.")
+    """Обрабатывает успешную оплату"""
+    payload = message.successful_payment.invoice_payload
+
+    # Извлекаем количество токенов из payload
+    if payload.startswith("tokens_"):
+        parts = payload.split("_")
+        tokens = int(parts[2])
+
+        await add_tokens(message.from_user.id, tokens)
+
+        tokens_k = tokens // 1000
+        await message.answer(
+            f"🎉 *Оплата прошла успешно!*\n\n"
+            f"На ваш счет зачислено *{tokens_k}K токенов*.\n\n"
+            f"Теперь вы можете задавать вопросы агенту!"
+        )
 
 @dp.message(Command("new"))
 async def handle_new_session(message: Message, state: FSMContext):
