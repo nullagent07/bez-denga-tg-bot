@@ -63,11 +63,25 @@ async def check_subscription(user_id: int) -> bool:
     return False
 
 async def update_subscription(user_id: int, days: int):
-    end_date = datetime.now() + timedelta(days=days)
     async with aiosqlite.connect(DB_NAME) as db:
+        # Проверяем есть ли уже подписка
+        async with db.execute("SELECT end_date FROM subscriptions WHERE user_id = ?", (user_id,)) as cursor:
+            row = await cursor.fetchone()
+            if row:
+                # Если подписка есть и еще активна, добавляем дни к существующей дате
+                existing_end = datetime.fromisoformat(row[0])
+                if existing_end > datetime.now():
+                    end_date = existing_end + timedelta(days=days)
+                else:
+                    # Если подписка истекла, начинаем с текущей даты
+                    end_date = datetime.now() + timedelta(days=days)
+            else:
+                # Новая подписка
+                end_date = datetime.now() + timedelta(days=days)
+
         await db.execute("INSERT INTO subscriptions (user_id, end_date) VALUES (?, ?) ON CONFLICT(user_id) DO UPDATE SET end_date = excluded.end_date", (user_id, end_date.isoformat()))
         await db.commit()
-    logging.info(f"Подписка для пользователя {user_id} обновлена до {end_date}.")
+    logging.info(f"Подписка для пользователя {user_id} продлена до {end_date}.")
 
 async def get_subscription_info(user_id: int) -> dict | None:
     # Тестовые пользователи
