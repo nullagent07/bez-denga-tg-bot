@@ -30,6 +30,7 @@ AGENT_OS_URL = os.getenv("AGENT_OS_URL")
 AGENT_ID = os.getenv("AGENT_ID")
 SUBSCRIPTION_PRICE = int(os.getenv("SUBSCRIPTION_PRICE_STARS", 10))
 SUBSCRIPTION_DURATION = int(os.getenv("SUBSCRIPTION_DURATION_DAYS", 30))
+TEST_USER_IDS = [int(uid) for uid in os.getenv("TEST_USER_IDS", "").split(",") if uid.strip()]
 
 WEB_SERVER_HOST = os.getenv("WEB_SERVER_HOST", "127.0.0.1")
 WEB_SERVER_PORT = int(os.getenv("WEB_SERVER_PORT", 8080))
@@ -51,6 +52,9 @@ async def init_db():
         await db.commit()
 
 async def check_subscription(user_id: int) -> bool:
+    # Тестовые пользователи всегда имеют доступ
+    if user_id in TEST_USER_IDS:
+        return True
     async with aiosqlite.connect(DB_NAME) as db:
         async with db.execute("SELECT end_date FROM subscriptions WHERE user_id = ?", (user_id,)) as cursor:
             row = await cursor.fetchone()
@@ -88,19 +92,31 @@ async def agent_chat(user_id: int, message: str, session_id: str | None, bot_mes
         async with http_client.stream("POST", f"{AGENT_OS_URL}/agents/{AGENT_ID}/runs", data=data) as response:
             response.raise_for_status()
             async for chunk in response.aiter_text():
-                if chunk.strip().startswith("data:"):
-                    line = chunk.strip()[5:].strip()
-                    if '"event": "RunContent"' in line and '"content":' in line:
+                if not chunk.strip():
+                    continue
+                logging.debug(f"Chunk: {chunk[:100]}")
+
+                # Обрабатываем SSE формат
+                for line in chunk.split('\n'):
+                    line = line.strip()
+                    if line.startswith("data:"):
+                        data_str = line[5:].strip()
+                        if not data_str or data_str == "[DONE]":
+                            continue
                         try:
-                            data_json = json.loads(line)
-                            content_chunk = data_json.get("content", "")
-                            full_response += content_chunk
-                            current_time = asyncio.get_event_loop().time()
-                            if current_time - last_edit_time > 1.0:
-                                await bot_message.edit_text(full_response + "...")
-                                last_edit_time = current_time
-                        except (json.JSONDecodeError, asyncio.TimeoutError):
-                            pass
+                            data_json = json.loads(data_str)
+                            if data_json.get("event") == "RunContent":
+                                content_chunk = data_json.get("content", "")
+                                if content_chunk:
+                                    full_response += content_chunk
+                                    current_time = asyncio.get_event_loop().time()
+                                    if current_time - last_edit_time > 1.0:
+                                        await bot_message.edit_text(full_response + "...")
+                                        last_edit_time = current_time
+                        except json.JSONDecodeError as e:
+                            logging.warning(f"JSON decode error: {e}, data: {data_str[:100]}")
+
+        logging.info(f"Финальный ответ длиной {len(full_response)} символов")
         await bot_message.edit_text(full_response or "Агент завершил работу, но не предоставил ответ.")
     except httpx.HTTPStatusError as e:
         await bot_message.edit_text(f"❌ *Ошибка сервера агента:* `{e.response.status_code}`. Попробуйте позже.")
