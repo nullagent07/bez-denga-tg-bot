@@ -209,7 +209,12 @@ async def agent_chat(user_id: int, message: str, session_id: str | None, bot_mes
                             continue
                         try:
                             data_json = json.loads(data_str)
-                            if data_json.get("event") == "RunContent":
+                            event_type = data_json.get("event")
+
+                            # Логируем все события для отладки
+                            logging.info(f"Событие: {event_type}, данные: {str(data_json)[:200]}")
+
+                            if event_type == "RunContent":
                                 content_chunk = data_json.get("content", "")
                                 if content_chunk:
                                     full_response += content_chunk
@@ -217,11 +222,27 @@ async def agent_chat(user_id: int, message: str, session_id: str | None, bot_mes
                                     if current_time - last_edit_time > 1.0:
                                         await bot_message.edit_text(full_response + "...")
                                         last_edit_time = current_time
-                            # Извлекаем метрики токенов
-                            elif data_json.get("event") == "RunMetrics":
+
+                            # Извлекаем метрики токенов из разных возможных событий
+                            elif event_type == "RunMetrics":
                                 metrics = data_json.get("metrics", {})
                                 total_tokens_used = metrics.get("total_tokens", 0)
-                                logging.info(f"Токены использованы: {total_tokens_used}")
+                                logging.info(f"RunMetrics - Токены: {total_tokens_used}")
+
+                            elif event_type == "RunResponse":
+                                # Иногда метрики в RunResponse
+                                metrics = data_json.get("metrics", {})
+                                if metrics:
+                                    total_tokens_used = metrics.get("total_tokens", 0)
+                                    logging.info(f"RunResponse - Токены: {total_tokens_used}")
+
+                            # Проверяем наличие метрик в любом событии
+                            if "metrics" in data_json and total_tokens_used == 0:
+                                metrics = data_json.get("metrics", {})
+                                if "total_tokens" in metrics:
+                                    total_tokens_used = metrics["total_tokens"]
+                                    logging.info(f"Найдены метрики в {event_type}: {total_tokens_used}")
+
                         except json.JSONDecodeError as e:
                             logging.warning(f"JSON decode error: {e}, data: {data_str[:100]}")
 
@@ -347,14 +368,17 @@ async def handle_menu_subscription(callback: CallbackQuery):
         used = sub_info["tokens_used"]
         reset_date = sub_info["last_reset_date"]
 
-        balance_k = balance // 1000
-        used_k = used // 1000
+        # Форматируем токены красиво
+        def format_tokens(tokens):
+            if tokens >= 1000:
+                return f"{tokens // 1000}K"
+            return str(tokens)
 
         text = (
             "💳 *Ваш баланс*\n\n"
-            f"💎 *Токенов:* {balance_k}K ({balance:,})\n"
-            f"📊 *Использовано:* {used_k}K ({used:,})\n"
-            f"📅 *Сброс:* {reset_date.strftime('%d.%m.%Y')}\n\n"
+            f"💎 *Токенов осталось:* {format_tokens(balance)} ({balance:,})\n"
+            f"📊 *Использовано:* {format_tokens(used)} ({used:,})\n"
+            f"📅 *Обнуление:* {reset_date.strftime('%d.%m.%Y')}\n\n"
         )
 
         if balance < 10000:
@@ -392,13 +416,17 @@ async def handle_balance_command(message: Message):
     elif sub_info and sub_info.get("is_active"):
         balance = sub_info["tokens_balance"]
         used = sub_info["tokens_used"]
-        balance_k = balance // 1000
-        used_k = used // 1000
+
+        # Форматируем токены красиво
+        def format_tokens(tokens):
+            if tokens >= 1000:
+                return f"{tokens // 1000}K"
+            return str(tokens)
 
         text = (
             "💳 *Ваш баланс*\n\n"
-            f"💎 *Токенов:* {balance_k}K ({balance:,})\n"
-            f"📊 *Использовано:* {used_k}K ({used:,})"
+            f"💎 *Токенов осталось:* {format_tokens(balance)} ({balance:,})\n"
+            f"📊 *Использовано:* {format_tokens(used)} ({used:,})"
         )
 
         if balance < 10000:
