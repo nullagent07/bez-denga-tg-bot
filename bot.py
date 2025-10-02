@@ -29,12 +29,16 @@ BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
 AGENT_OS_URL = os.getenv("AGENT_OS_URL")
 AGENT_ID = os.getenv("AGENT_ID")
 
-# Пакеты токенов (stars : tokens)
-TOKEN_PACKAGES = {
-    1: 100000,   # 50 звезд = 100k токенов
-    100: 250000,  # 100 звезд = 250k токенов
-    200: 600000,  # 200 звезд = 600k токенов
-}
+# Пакеты токенов (stars : tokens) - загружаем из .env
+def load_token_packages():
+    packages_str = os.getenv("TOKEN_PACKAGES", "1:100000,100:250000,200:600000")
+    packages = {}
+    for pair in packages_str.split(","):
+        stars, tokens = pair.strip().split(":")
+        packages[int(stars)] = int(tokens)
+    return packages
+
+TOKEN_PACKAGES = load_token_packages()
 
 TEST_USER_IDS = [int(uid) for uid in os.getenv("TEST_USER_IDS", "").split(",") if uid.strip()]
 
