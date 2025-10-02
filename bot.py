@@ -28,6 +28,7 @@ logging.basicConfig(level=logging.INFO)
 BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
 AGENT_OS_URL = os.getenv("AGENT_OS_URL")
 AGENT_ID = os.getenv("AGENT_ID")
+OS_SECURITY_KEY = os.getenv("OS_SECURITY_KEY")
 
 # Пакеты токенов (stars : tokens) - загружаем из .env
 def load_token_packages():
@@ -172,7 +173,7 @@ async def get_agent_sessions(user_id: int, page: int = 1, limit: int = 5):
             "limit": limit,
             "page": page,
             "sort_order": "desc"
-        })
+        }, headers={"Authorization": f"Bearer {OS_SECURITY_KEY}"})
         response.raise_for_status()
         json_data = response.json()
         return json_data.get("data", []), json_data.get("total", 0)
@@ -182,7 +183,7 @@ async def get_agent_sessions(user_id: int, page: int = 1, limit: int = 5):
 
 async def delete_agent_session(session_id: str):
     try:
-        response = await http_client.delete(f"{AGENT_OS_URL}/sessions/{session_id}")
+        response = await http_client.delete(f"{AGENT_OS_URL}/sessions/{session_id}", headers={"Authorization": f"Bearer {OS_SECURITY_KEY}"})
         response.raise_for_status()
         return True
     except httpx.HTTPError as e:
@@ -197,7 +198,7 @@ async def agent_chat(user_id: int, message: str, session_id: str | None, bot_mes
     total_tokens_used = 0
 
     try:
-        async with http_client.stream("POST", f"{AGENT_OS_URL}/agents/{AGENT_ID}/runs", data=data) as response:
+        async with http_client.stream("POST", f"{AGENT_OS_URL}/agents/{AGENT_ID}/runs", data=data, headers={"Authorization": f"Bearer {OS_SECURITY_KEY}"}) as response:
             response.raise_for_status()
             async for chunk in response.aiter_text():
                 if not chunk.strip():
